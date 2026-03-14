@@ -83,3 +83,14 @@ const handleSignin = async (model, userType, req, res) => {
 
 app.post("/admin-signup", (req, res) => handleSignup(adminModel, "Admin", req, res));
 app.post("/admin-signin", (req, res) => handleSignin(adminModel, "Admin", req, res));
+
+const readerSchema = new mongoose.Schema({
+    name: { type: String, required: true },
+    email: { type: String, required: true, unique: true, trim: true },
+    password: { type: String, required: true },
+    phone: { type: String, required: true }
+})
+const readerModel = mongoose.model("reader", readerSchema)
+
+app.post("/reader-signup", (req, res) => handleSignup(readerModel, "Reader", req, res));
+app.post("/reader-signin", (req, res) => handleSignin(readerModel, "Reader", req, res));
