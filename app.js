@@ -94,3 +94,56 @@ const readerModel = mongoose.model("reader", readerSchema)
 
 app.post("/reader-signup", (req, res) => handleSignup(readerModel, "Reader", req, res));
 app.post("/reader-signin", (req, res) => handleSignin(readerModel, "Reader", req, res));
+
+const bookSchema = new mongoose.Schema({
+    link: { type: String, required: true },
+    title: { type: String, required: true },
+    author: { type: String, required: true },
+    description: { type: String, required: true },
+    genre: { type: String, required: true },
+    quantity: { type: Number, required: true }
+})
+const bookModel = mongoose.model("book", bookSchema)
+
+const fineSchema = new mongoose.Schema({
+    readerId: { type: mongoose.Schema.Types.ObjectId, ref: "reader", required: true },
+    amount: { type: Number, required: true },
+    reason: { type: String, required: true },
+    status: { type: String, enum: ['outstanding', 'paid'], default: 'outstanding' },
+    paymentId: { type: String }
+})
+const fineModel = mongoose.model("fine", fineSchema)
+
+const borrowingSchema = new mongoose.Schema({
+    readerId: { type: mongoose.Schema.Types.ObjectId, ref: "reader", required: true },
+    bookId: { type: mongoose.Schema.Types.ObjectId, ref: "book", required: true },
+    borrowDate: { type: Date, default: Date.now },
+    dueDate: { type: Date, required: true },
+    returnDate: { type: Date },
+    status: { type: String, enum: ['active', 'returned'], default: 'active' }
+});
+const borrowingModel = mongoose.model("borrowing", borrowingSchema);
+
+app.post("/add-book", async (req, res) => {
+    try {
+        const input = req.body;
+        const book = new bookModel(input);
+        await book.save();
+        res.status(201).json({ status: "success", message: "Book added successfully.", data: book });
+    } catch (e) {
+        console.log("Error adding book:", e);
+        if (e.name === 'ValidationError') {
+            return res.status(400).json({ status: "error", message: e.message });
+        }
+        res.status(500).json({ status: "error", message: "Failed to add book." });
+    }
+})
+app.post("/books", async (req, res) => {
+    try {
+        const books = await bookModel.find();
+        res.json(books);
+    } catch (e) {
+        console.log("Error fetching books:", e);
+        res.status(500).json({ status: "error", message: "Failed to fetch books." });
+    }
+})
