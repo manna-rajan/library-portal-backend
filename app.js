@@ -147,3 +147,118 @@ app.post("/books", async (req, res) => {
         res.status(500).json({ status: "error", message: "Failed to fetch books." });
     }
 })
+
+app.post("/books/borrow-multiple", async (req, res) => {
+    try {
+        const { readerId, bookIds } = req.body;
+
+        if (!bookIds || !Array.isArray(bookIds) || bookIds.length === 0) {
+            return res.status(400).json({ status: "error", message: "No book IDs provided." });
+        }
+
+        // Validate all books before proceeding
+        const books = await bookModel.find({ '_id': { $in: bookIds } });
+        if (books.length !== bookIds.length) {
+            return res.status(404).json({ status: "error", message: "One or more selected books could not be found." });
+        }
+        for (const book of books) {
+            if (book.quantity < 1) {
+                return res.status(409).json({ status: "error", message: `Book "${book.title}" is out of stock.` });
+            }
+        }
+
+        // Process each book
+        const borrowedBooks = [];
+        for (const bookId of bookIds) {
+            const book = books.find(b => b._id.toString() === bookId);
+            await bookModel.findByIdAndUpdate(bookId, { $inc: { quantity: -1 } });
+
+            const dueDate = new Date();
+            dueDate.setDate(dueDate.getDate() + 30);
+
+            const borrowing = new borrowingModel({ readerId, bookId, dueDate });
+            await borrowing.save();
+            borrowedBooks.push(borrowing);
+        }
+
+        res.json({ status: "success", message: "All selected books borrowed successfully.", data: borrowedBooks });
+
+    } catch (e) {
+        console.log("Error borrowing multiple books:", e);
+        res.status(500).json({ status: "error", message: "Failed to borrow books." });
+    }
+});
+
+// Endpoint for a reader to return a borrowed book.
+app.post("/books/return", async (req, res) => {
+    try {
+        const { borrowingId } = req.body;
+
+        const borrowing = await borrowingModel.findOne({ _id: borrowingId, status: 'active' }).populate('bookId', 'title');
+        if (!borrowing) {
+            return res.status(404).json({ status: "error", message: "Active borrowing record not found." });
+        }
+
+        // Update borrowing status and increment book quantity.
+        borrowing.status = 'returned';
+        const returnDate = new Date();
+        borrowing.returnDate = returnDate;
+
+        // Calculate Fine immediately
+        const gracePeriodDays = 4;
+        const finePerDay = 2;
+
+
+        const dueDate = new Date(borrowing.dueDate);
+        const returnDateObj = new Date(returnDate);
+        returnDateObj.setHours(0, 0, 0, 0);
+        dueDate.setHours(0, 0, 0, 0);
+
+        const timeDifference = returnDateObj.getTime() - dueDate.getTime();
+        const daysOverdue = Math.max(0, Math.floor(timeDifference / (1000 * 3600 * 24)));
+
+        if (daysOverdue > gracePeriodDays) {
+            const fineAmount = daysOverdue * finePerDay;
+            const reason = `Late return for book: ${borrowing.bookId.title}. Overdue by ${daysOverdue} days.`;
+
+
+            await fineModel.create({ readerId: borrowing.readerId, amount: fineAmount, reason, status: 'outstanding' });
+        }
+
+        await bookModel.findByIdAndUpdate(borrowing.bookId._id, { $inc: { quantity: 1 } });
+
+        await borrowing.save();
+        res.json({ status: "success", message: "Book return processed." });
+    } catch (e) {
+        console.log("Error returning book:", e);
+        res.status(500).json({ status: "error", message: "Failed to return book." });
+    }
+});
+
+// Endpoint to fetch all active borrowings for a specific reader.
+app.post("/borrowings", async (req, res) => {
+    try {
+        const { readerId } = req.body;
+        const borrowings = await borrowingModel.find({ readerId: readerId, status: 'active' })
+            .populate('bookId', 'title author link');
+        res.json({ status: 'success', data: borrowings });
+    } catch (e) {
+        console.log("Error fetching borrowings:", e);
+        res.status(500).json({ status: "error", message: "Failed to fetch borrowings." });
+    }
+});
+
+// Endpoint to fetch all fines and the total fine amount for a specific reader.
+app.post("/fines", async (req, res) => {
+    try {
+        const { readerId } = req.body;
+
+        // Fetch all outstanding fines for the reader.
+        const fines = await fineModel.find({ readerId: readerId, status: 'outstanding' });
+        const totalFine = fines.reduce((sum, fine) => sum + fine.amount, 0);
+        res.json({ status: 'success', data: fines, total: totalFine });
+    } catch (e) {
+        console.log("Error fetching fines:", e);
+        res.status(500).json({ status: "error", message: "Failed to fetch fines." });
+    }
+});
