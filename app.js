@@ -262,3 +262,196 @@ app.post("/fines", async (req, res) => {
         res.status(500).json({ status: "error", message: "Failed to fetch fines." });
     }
 });
+
+// Admin endpoint to fetch all borrowing records from all users.
+app.post("/admin/borrowings", async (req, res) => {
+    try {
+        const allBorrowings = await borrowingModel.find({})
+            .populate('bookId', 'title author')
+            .populate('readerId', 'name email')
+            .sort({ borrowDate: -1 });
+        res.json({ status: 'success', data: allBorrowings });
+    } catch (e) {
+        console.log("Error fetching all borrowings:", e);
+        res.status(500).json({ status: "error", message: "Failed to fetch all borrowings." });
+    }
+});
+
+// Admin endpoint to fetch all fine records from all users.
+app.post("/admin/fines", async (req, res) => {
+    try {
+        const allFines = await fineModel.find({})
+            .populate('readerId', 'name email')
+            .sort({ _id: -1 });
+        res.json({ status: 'success', data: allFines });
+    } catch (e) {
+        console.log("Error fetching all fines:", e);
+        res.status(500).json({ status: "error", message: "Failed to fetch all fines." });
+    }
+});
+
+// Admin endpoint to calculate potential fines for all currently active overdue books.
+app.post("/admin/calculate-active-fines", async (req, res) => {
+    try {
+        const activeBorrowings = await borrowingModel.find({ status: 'active' })
+            .populate('bookId', 'title')
+            .populate('readerId', 'name email');
+
+        const overdueList = [];
+        const gracePeriodDays = 4;
+        const finePerDay = 2;
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        activeBorrowings.forEach(borrowing => {
+            const dueDate = new Date(borrowing.dueDate);
+            dueDate.setHours(0, 0, 0, 0);
+
+            if (today > dueDate) {
+                const timeDifference = today.getTime() - dueDate.getTime();
+                const daysOverdue = Math.floor(timeDifference / (1000 * 3600 * 24));
+
+                if (daysOverdue > gracePeriodDays) {
+                    const fineAmount = daysOverdue * finePerDay;
+                    overdueList.push({
+                        borrowingId: borrowing._id,
+                        bookTitle: borrowing.bookId.title,
+                        readerName: borrowing.readerId.name,
+                        readerEmail: borrowing.readerId.email,
+                        dueDate: borrowing.dueDate,
+                        daysOverdue: daysOverdue,
+                        estimatedFine: fineAmount
+                    });
+                }
+            }
+        });
+
+        res.json({ status: 'success', data: overdueList });
+    } catch (e) {
+        console.log("Error calculating active fines:", e);
+        res.status(500).json({ status: "error", message: "Failed to calculate active fines." });
+    }
+});
+
+// Creates a payment order with Cashfree to allow a user to pay their fines.
+app.post("/create-payment-order", async (req, res) => {
+    try {
+        const { readerId } = req.body;
+        if (!readerId) {
+            return res.status(400).json({ status: "error", message: "Reader ID is missing from the request." });
+        }
+
+        const reader = await readerModel.findById(readerId);
+        if (!reader) {
+            return res.status(404).json({ status: "error", message: "Reader not found." });
+        }
+
+        // 1. Securely calculate the total fine amount on the server-side to prevent client-side manipulation.
+        const finePipeline = await fineModel.aggregate([
+            { $match: { readerId: new mongoose.Types.ObjectId(readerId), status: 'outstanding' } },
+            { $group: { _id: null, totalAmount: { $sum: '$amount' } } }
+        ]);
+
+        const totalFine = finePipeline.length > 0 ? finePipeline[0].totalAmount : 0;
+
+
+        if (totalFine <= 0) {
+            return res.status(400).json({ status: "error", message: "No outstanding fines to pay." });
+        }
+
+        // Generate a unique order ID for this transaction.
+        const order_id = `order_${crypto.randomBytes(12).toString('hex')}`;
+
+        // Prepare the request payload for the Cashfree API.
+        const options = {
+            method: 'POST',
+            url: `${CASHFREE_API_URL}/orders`,
+            headers: {
+                'accept': 'application/json',
+                'x-api-version': '2023-08-01',
+                'x-client-id': process.env.CASHFREE_APP_ID,
+                'x-client-secret': process.env.CASHFREE_SECRET_KEY,
+                'content-type': 'application/json'
+            },
+            data: {
+                order_id: order_id,
+                order_amount: parseFloat(totalFine.toFixed(2)),
+                order_currency: 'INR',
+                customer_details: {
+                    customer_id: readerId,
+                    customer_phone: reader.phone,
+                    customer_email: reader.email
+                },
+                order_meta: {
+                    return_url: `${FRONTEND_URL}/pay-fines?order_id={order_id}`
+                }
+            }
+        };
+
+        const response = await axios.request(options);
+
+        // Send the response from Cashfree (which includes the payment_session_id) to the frontend.
+        res.json({ status: "success", data: response.data });
+
+    } catch (e) {
+        console.error("Error creating payment order:", e.response?.data || e.message);
+        res.status(500).json({
+            status: "error",
+            message: e.response?.data?.message || "Failed to create payment order."
+        });
+    }
+});
+
+// Verifies the status of a payment with Cashfree after the user returns from the payment gateway.
+// This is a critical security step to confirm payment before clearing fines.
+app.post("/verify-payment", async (req, res) => {
+    try {
+        const { order_id, readerId } = req.body;
+
+        if (!order_id || !readerId) {
+            return res.status(400).json({ status: "error", message: "Order ID and Reader ID are required." });
+        }
+
+        // Make a secure, server-to-server call to Cashfree to get the authoritative order status.
+        const options = {
+            method: 'GET',
+            url: `${CASHFREE_API_URL}/orders/${order_id}`,
+            headers: {
+                'accept': 'application/json',
+                'x-api-version': '2023-08-01',
+                'x-client-id': process.env.CASHFREE_APP_ID,
+                'x-client-secret': process.env.CASHFREE_SECRET_KEY
+            }
+        };
+
+        const response = await axios.request(options);
+        const order = response.data;
+
+        // Security check: Ensure the customer ID in the order matches the reader ID from our database.
+        if (order.customer_details.customer_id !== readerId) {
+            return res.status(403).json({ status: "error", message: "Payment verification failed: Mismatched user." });
+        }
+
+        // If the payment was successful, mark all outstanding fines as 'paid' for that reader.
+        if (order.order_status === "PAID") {
+            // Prevent replay attacks: Check if this order ID has already been used to clear fines.
+            const alreadyProcessed = await fineModel.findOne({ paymentId: order_id });
+
+            if (!alreadyProcessed) {
+                await fineModel.updateMany({ readerId: readerId, status: 'outstanding' }, { $set: { status: 'paid', paymentId: order_id } });
+            }
+        }
+
+        res.json({ status: 'success', data: order });
+    } catch (e) {
+        console.error("Error verifying payment:", e.response?.data || e.message);
+        res.status(500).json({
+            status: "error",
+            message: e.response?.data?.message || "Failed to verify payment status."
+        });
+    }
+});
+
+app.listen(3001, () => {
+    console.log("Library portal server started on port 3001");
+});
