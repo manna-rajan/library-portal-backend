@@ -7,18 +7,22 @@ const axios = require('axios');
 const crypto = require('crypto');
 
 const app = express();
-app.use(cors());
+app.use(cors({
+  origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+  credentials: true
+}));
 const saltRounds = 10;
 
-const FRONTEND_URL = 'http://localhost:3000';
-const CASHFREE_API_URL = 'https://sandbox.cashfree.com/pg';
+const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
+const CASHFREE_API_URL = process.env.CASHFREE_API_URL || 'https://sandbox.cashfree.com/pg';
+
+// Centralized business logic constants
+const FINE_GRACE_PERIOD_DAYS = 4;
+const FINE_PER_DAY = 2;
 
 const hashPassword = async (password) => {
     return await bcrypt.hash(password, saltRounds);
 }
-const dns = require('node:dns');
-dns.setServers(['8.8.8.8', '8.8.4.4']);
-
 mongoose.connect(process.env.MONGO_URL).then(() => { console.log("Mongoose connected") }).catch((e) => console.log(e));
 
 const adminSchema = new mongoose.Schema({
@@ -126,8 +130,19 @@ const borrowingModel = mongoose.model("borrowing", borrowingSchema);
 
 app.post("/add-book", async (req, res) => {
     try {
-        const input = req.body;
-        const book = new bookModel(input);
+        const { adminId, ...bookData } = req.body;
+
+        if (!adminId || !mongoose.Types.ObjectId.isValid(adminId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Admin access required." });
+        }
+
+        const admin = await adminModel.findById(adminId);
+        if (!admin) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Admin not found." });
+        }
+
+        // Use only the book data to create the new book model
+        const book = new bookModel(bookData);
         await book.save();
         res.status(201).json({ status: "success", message: "Book added successfully.", data: book });
     } catch (e) {
@@ -151,6 +166,16 @@ app.post("/books", async (req, res) => {
 app.post("/books/borrow-multiple", async (req, res) => {
     try {
         const { readerId, bookIds } = req.body;
+
+        if (!readerId || !mongoose.Types.ObjectId.isValid(readerId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Reader access required." });
+        }
+
+        const reader = await readerModel.findById(readerId);
+        if (!reader) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Reader not found." });
+        }
+
 
         if (!bookIds || !Array.isArray(bookIds) || bookIds.length === 0) {
             return res.status(400).json({ status: "error", message: "No book IDs provided." });
@@ -192,11 +217,20 @@ app.post("/books/borrow-multiple", async (req, res) => {
 // Endpoint for a reader to return a borrowed book.
 app.post("/books/return", async (req, res) => {
     try {
-        const { borrowingId } = req.body;
+        const { borrowingId, readerId } = req.body;
+
+        if (!readerId || !mongoose.Types.ObjectId.isValid(readerId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Reader access required." });
+        }
 
         const borrowing = await borrowingModel.findOne({ _id: borrowingId, status: 'active' }).populate('bookId', 'title');
         if (!borrowing) {
             return res.status(404).json({ status: "error", message: "Active borrowing record not found." });
+        }
+
+        // Security Check: Ensure the user returning the book is the one who borrowed it.
+        if (borrowing.readerId.toString() !== readerId) {
+            return res.status(403).json({ status: "error", message: "Forbidden: You do not have permission to return this book." });
         }
 
         // Update borrowing status and increment book quantity.
@@ -205,10 +239,6 @@ app.post("/books/return", async (req, res) => {
         borrowing.returnDate = returnDate;
 
         // Calculate Fine immediately
-        const gracePeriodDays = 4;
-        const finePerDay = 2;
-
-
         const dueDate = new Date(borrowing.dueDate);
         const returnDateObj = new Date(returnDate);
         returnDateObj.setHours(0, 0, 0, 0);
@@ -217,8 +247,8 @@ app.post("/books/return", async (req, res) => {
         const timeDifference = returnDateObj.getTime() - dueDate.getTime();
         const daysOverdue = Math.max(0, Math.floor(timeDifference / (1000 * 3600 * 24)));
 
-        if (daysOverdue > gracePeriodDays) {
-            const fineAmount = daysOverdue * finePerDay;
+        if (daysOverdue > FINE_GRACE_PERIOD_DAYS) {
+            const fineAmount = daysOverdue * FINE_PER_DAY;
             const reason = `Late return for book: ${borrowing.bookId.title}. Overdue by ${daysOverdue} days.`;
 
 
@@ -227,8 +257,12 @@ app.post("/books/return", async (req, res) => {
 
         await bookModel.findByIdAndUpdate(borrowing.bookId._id, { $inc: { quantity: 1 } });
 
+        // After processing, get the current total fine for the user to return to the client
+        const fines = await fineModel.find({ readerId: borrowing.readerId, status: 'outstanding' });
+        const totalFine = fines.reduce((sum, fine) => sum + fine.amount, 0);
+
         await borrowing.save();
-        res.json({ status: "success", message: "Book return processed." });
+        res.json({ status: "success", message: "Book return processed.", data: { totalFine } });
     } catch (e) {
         console.log("Error returning book:", e);
         res.status(500).json({ status: "error", message: "Failed to return book." });
@@ -239,6 +273,16 @@ app.post("/books/return", async (req, res) => {
 app.post("/borrowings", async (req, res) => {
     try {
         const { readerId } = req.body;
+
+        if (!readerId || !mongoose.Types.ObjectId.isValid(readerId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Reader access required." });
+        }
+
+        const reader = await readerModel.findById(readerId);
+        if (!reader) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Reader not found." });
+        }
+
         const borrowings = await borrowingModel.find({ readerId: readerId, status: 'active' })
             .populate('bookId', 'title author link');
         res.json({ status: 'success', data: borrowings });
@@ -253,6 +297,15 @@ app.post("/fines", async (req, res) => {
     try {
         const { readerId } = req.body;
 
+        if (!readerId || !mongoose.Types.ObjectId.isValid(readerId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Reader access required." });
+        }
+
+        const reader = await readerModel.findById(readerId);
+        if (!reader) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Reader not found." });
+        }
+
         // Fetch all outstanding fines for the reader.
         const fines = await fineModel.find({ readerId: readerId, status: 'outstanding' });
         const totalFine = fines.reduce((sum, fine) => sum + fine.amount, 0);
@@ -266,6 +319,16 @@ app.post("/fines", async (req, res) => {
 // Admin endpoint to fetch all borrowing records from all users.
 app.post("/admin/borrowings", async (req, res) => {
     try {
+        const { adminId } = req.body;
+        if (!adminId || !mongoose.Types.ObjectId.isValid(adminId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Admin access required." });
+        }
+
+        const admin = await adminModel.findById(adminId);
+        if (!admin) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Admin not found." });
+        }
+
         const allBorrowings = await borrowingModel.find({})
             .populate('bookId', 'title author')
             .populate('readerId', 'name email')
@@ -280,6 +343,16 @@ app.post("/admin/borrowings", async (req, res) => {
 // Admin endpoint to fetch all fine records from all users.
 app.post("/admin/fines", async (req, res) => {
     try {
+        const { adminId } = req.body;
+        if (!adminId || !mongoose.Types.ObjectId.isValid(adminId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Admin access required." });
+        }
+
+        const admin = await adminModel.findById(adminId);
+        if (!admin) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Admin not found." });
+        }
+
         const allFines = await fineModel.find({})
             .populate('readerId', 'name email')
             .sort({ _id: -1 });
@@ -293,13 +366,21 @@ app.post("/admin/fines", async (req, res) => {
 // Admin endpoint to calculate potential fines for all currently active overdue books.
 app.post("/admin/calculate-active-fines", async (req, res) => {
     try {
+        const { adminId } = req.body;
+        if (!adminId || !mongoose.Types.ObjectId.isValid(adminId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Admin access required." });
+        }
+
+        const admin = await adminModel.findById(adminId);
+        if (!admin) {
+            return res.status(403).json({ status: "error", message: "Forbidden: Admin not found." });
+        }
+
         const activeBorrowings = await borrowingModel.find({ status: 'active' })
             .populate('bookId', 'title')
             .populate('readerId', 'name email');
 
         const overdueList = [];
-        const gracePeriodDays = 4;
-        const finePerDay = 2;
         const today = new Date();
         today.setHours(0, 0, 0, 0);
 
@@ -311,8 +392,8 @@ app.post("/admin/calculate-active-fines", async (req, res) => {
                 const timeDifference = today.getTime() - dueDate.getTime();
                 const daysOverdue = Math.floor(timeDifference / (1000 * 3600 * 24));
 
-                if (daysOverdue > gracePeriodDays) {
-                    const fineAmount = daysOverdue * finePerDay;
+                if (daysOverdue > FINE_GRACE_PERIOD_DAYS) {
+                    const fineAmount = daysOverdue * FINE_PER_DAY;
                     overdueList.push({
                         borrowingId: borrowing._id,
                         bookTitle: borrowing.bookId.title,
@@ -337,11 +418,12 @@ app.post("/admin/calculate-active-fines", async (req, res) => {
 app.post("/create-payment-order", async (req, res) => {
     try {
         const { readerId } = req.body;
-        if (!readerId) {
-            return res.status(400).json({ status: "error", message: "Reader ID is missing from the request." });
+
+        if (!readerId || !mongoose.Types.ObjectId.isValid(readerId)) {
+            return res.status(401).json({ status: "error", message: "Unauthorized: Reader access required." });
         }
 
-        const reader = await readerModel.findById(readerId);
+        const reader = await readerModel.findById(readerId); // This now also serves as a validation check
         if (!reader) {
             return res.status(404).json({ status: "error", message: "Reader not found." });
         }
@@ -452,6 +534,7 @@ app.post("/verify-payment", async (req, res) => {
     }
 });
 
-app.listen(3001, () => {
-    console.log("Library portal server started on port 3001");
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => {
+    console.log(`Library portal server started on port ${PORT}`);
 });
